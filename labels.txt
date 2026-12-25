@@ -1,0 +1,11 @@
+0 Thiet bi
+1 cardboard
+2 Kim loai xay dung
+3 Xay dung khong phai kim loai
+4 Xop
+5 Thuc an
+6 Thuy tinh
+7 Kim loai
+8 Khac
+9 Giay
+10 Nhua
