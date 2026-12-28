@@ -4,7 +4,6 @@ import hashlib
 import io
 import random
 import re
-import shutil
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +23,7 @@ warnings.filterwarnings("ignore", category=UserWarning)
 BASE_DIR = Path(__file__).resolve().parent
 ORIGINAL_MODEL_PATH = BASE_DIR / "keras_model.keras"
 LABELS_PATH = BASE_DIR / "labels.txt"
+TRAIN_METADATA_PATH = BASE_DIR / "train_metadata.csv"
 
 MODELS_DIR = BASE_DIR / "models"
 ACTIVE_MODEL_FILE = MODELS_DIR / "active_model.txt"
@@ -33,6 +33,23 @@ REVIEW_LOG_PATH = REVIEW_DIR / "review_log.csv"
 BACKUP_LOG_PATH = REVIEW_DIR / "retrain_history.csv"
 
 IMG_SIZE = (224, 224)
+
+# Ánh xạ 13 nhãn trong train_metadata.csv -> 11 nhãn trong labels.txt
+CSV_LABEL_TO_MODEL_LABEL: Dict[str, str] = {
+    "Appliance": "Thiet bi",
+    "Cardboard": "cardboard",
+    "Construction-Metal": "Kim loai xay dung",
+    "Construction-Nonmetal": "Xay dung khong phai kim loai",
+    "Foam": "Xop",
+    "Food": "Thuc an",
+    "Glass": "Thuy tinh",
+    "Metal": "Kim loai",
+    "Other": "Khac",
+    "Paper-Milk_Carton": "Giay",
+    "Paper-Other": "Giay",
+    "Paper-White": "Giay",
+    "Plastic": "Nhua",
+}
 
 # Danh sách domain thường có watermark để lọc bỏ khi tìm ảnh tự động
 WATERMARK_BLACKLIST = (
@@ -164,7 +181,6 @@ def set_active_model_path(path: Path) -> None:
 
 @st.cache_resource(show_spinner="Đang tải mô hình Keras...")
 def load_model_cached(model_path_str: str, mtime: float):
-    # mtime chỉ dùng để tự invalid cache khi file model thay đổi
     _ = mtime
     model_path = Path(model_path_str)
     try:
@@ -222,7 +238,6 @@ def apply_weight_rule(
     lbl = pred["label"]
     p_map = {name: p for name, p in pred["top3"]}
 
-    # Chai/ly nhựa rỗng thường nhẹ (< 45g), thủy tinh thường nặng (> 120g)
     if lbl == "Thuy tinh" and weight_g < 45:
         if "Nhua" in p_map:
             return "Nhua", f"Trọng lượng nhẹ ({weight_g:.0f}g < 45g) → điều chỉnh từ Thủy tinh sang Nhựa."
@@ -267,7 +282,6 @@ def download_image_from_url(url: str, timeout: int = 8) -> Optional[Image.Image]
         ):
             return None
         img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-        # Bỏ ảnh icon / thumbnail quá bé
         if img.width < 180 or img.height < 180:
             return None
         return img
@@ -278,7 +292,6 @@ def download_image_from_url(url: str, timeout: int = 8) -> Optional[Image.Image]
 def fetch_google_cse_images(
     query: str, api_key: str, cx: str, num: int = 10
 ) -> List[Tuple[str, str]]:
-    """Dùng Google Custom Search API chính thức nếu người dùng có key."""
     url = "https://www.googleapis.com/customsearch/v1"
     params = {
         "q": f"{query} -watermark -shutterstock -istock -getty -alamy",
@@ -296,7 +309,6 @@ def fetch_google_cse_images(
 
 
 def fetch_ddg_images(query: str, max_results: int = 20) -> List[Tuple[str, str]]:
-    """Tìm ảnh qua DuckDuckGo (không cần API key, hỗ trợ lọc domain watermark)."""
     clean_q = f"{query} -watermark -shutterstock -istock -getty -alamy -vecteezy"
     try:
         from ddgs import DDGS  # type: ignore
@@ -312,7 +324,6 @@ def fetch_ddg_images(query: str, max_results: int = 20) -> List[Tuple[str, str]]
 
 
 def fetch_wikimedia_images(query: str, limit: int = 15) -> List[Tuple[str, str]]:
-    """Nguồn dự phòng hoàn toàn miễn phí, bản quyền mở, không watermark."""
     url = "https://commons.wikimedia.org/w/api.php"
     params = {
         "action": "query",
@@ -463,50 +474,132 @@ def undo_last_feedback() -> Optional[str]:
 
 
 # ==============================================================================
-# HUẤN LUYỆN LẠI THEO BATCH & XUẤT FILE .KERAS MỚI
+# NẠP REPLAY BUFFER TỪ DỮ LIỆU GỐC ĐỂ CHỐNG QUÊN KIẾN THỨC
 # ==============================================================================
-def _build_augmented_batch(X: np.ndarray, y: np.ndarray, seed: int = 42) -> Tuple[np.ndarray, np.ndarray]:
-    """Tăng cường ảnh đơn giản (lật ngang, sáng/tối nhẹ) để tránh overfit khi ít mẫu."""
+def guess_replay_root() -> str:
+    """Tự dò thư mục ảnh train gốc nếu có sẵn cạnh app.py."""
+    for candidate in (
+        BASE_DIR / "train",
+        BASE_DIR / "Dataset" / "train",
+        BASE_DIR / "dataset" / "train",
+        BASE_DIR.parent / "Dataset" / "train",
+        Path(r"D:\giaphuluu&quynhnhu\Dataset\train"),
+    ):
+        if candidate.exists() and candidate.is_dir():
+            return str(candidate)
+    return ""
+
+
+def load_replay_samples(
+    replay_root: Path,
+    class_names: List[str],
+    per_class: int = 25,
+    seed: int = 42,
+) -> Tuple[List[np.ndarray], List[int], Dict[str, int]]:
+    """
+    Trộn ảnh từ bộ dữ liệu train gốc (đọc qua train_metadata.csv nếu có,
+    hoặc quét thư mục con trực tiếp) để giữ nguyên kiến thức 11 lớp cũ.
+    """
+    label_to_id = {lbl: i for i, lbl in enumerate(class_names)}
+    rng = random.Random(seed)
+    grouped: Dict[str, List[Path]] = {lbl: [] for lbl in class_names}
+
+    if TRAIN_METADATA_PATH.exists():
+        df_meta = pd.read_csv(TRAIN_METADATA_PATH)
+        for _, row in df_meta.iterrows():
+            csv_lbl = str(row.get("label", "")).strip()
+            mapped = CSV_LABEL_TO_MODEL_LABEL.get(csv_lbl)
+            if mapped not in grouped:
+                continue
+            rel = str(row.get("relative_path", "")).replace("\\", "/")
+            p = replay_root / rel
+            if not p.exists():
+                abs_p = Path(str(row.get("absolute_path", "")))
+                if abs_p.exists():
+                    p = abs_p
+            if p.exists():
+                grouped[mapped].append(p)
+    else:
+        for sub in replay_root.iterdir():
+            if not sub.is_dir():
+                continue
+            mapped = CSV_LABEL_TO_MODEL_LABEL.get(sub.name, sub.name)
+            if mapped not in grouped:
+                continue
+            for img_p in sub.rglob("*"):
+                if img_p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
+                    grouped[mapped].append(img_p)
+
+    X_rep: List[np.ndarray] = []
+    y_rep: List[int] = []
+    used_counts: Dict[str, int] = {}
+
+    for lbl, paths in grouped.items():
+        if not paths:
+            used_counts[lbl] = 0
+            continue
+        rng.shuffle(paths)
+        chosen = paths[:per_class]
+        cnt = 0
+        for p in chosen:
+            try:
+                img = Image.open(p).convert("RGB")
+                X_rep.append(preprocess_pil(img))
+                y_rep.append(label_to_id[lbl])
+                cnt += 1
+            except Exception:
+                continue
+        used_counts[lbl] = cnt
+
+    return X_rep, y_rep, used_counts
+
+
+def _build_augmented_batch(
+    X: np.ndarray, y: np.ndarray, seed: int = 42
+) -> Tuple[np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
-    aug_X = [X]
-    aug_y = [y]
+    aug_X = [X, X[:, :, ::-1, :]]
+    aug_y = [y, y]
 
-    # Lật ngang toàn bộ
-    aug_X.append(X[:, :, ::-1, :])
-    aug_y.append(y)
-
-    # Biến thiên độ sáng & tương phản nhẹ trong [-1, 1]
-    gain = rng.uniform(0.85, 1.15, size=(len(X), 1, 1, 1)).astype(np.float32)
-    bias = rng.uniform(-0.12, 0.12, size=(len(X), 1, 1, 1)).astype(np.float32)
-    bright = np.clip(X * gain + bias, -1.0, 1.0)
-    aug_X.append(bright)
+    gain = rng.uniform(0.88, 1.12, size=(len(X), 1, 1, 1)).astype(np.float32)
+    bias = rng.uniform(-0.10, 0.10, size=(len(X), 1, 1, 1)).astype(np.float32)
+    aug_X.append(np.clip(X * gain + bias, -1.0, 1.0))
     aug_y.append(y)
 
     return np.concatenate(aug_X, axis=0), np.concatenate(aug_y, axis=0)
 
 
-def safe_batch_retrain(
+# ==============================================================================
+# CẬP NHẬT MODEL AN TOÀN (REPLAY + WEIGHT BLENDING CHỐNG MẤT DỮ LIỆU GỐC)
+# ==============================================================================
+def incremental_update_keras(
     base_model_path: Path,
     class_names: List[str],
     df_log: pd.DataFrame,
-    epochs: int = 8,
-    learning_rate: float = 1e-4,
+    epochs: int = 4,
+    learning_rate: float = 3e-5,
     batch_size: int = 16,
     use_class_weight: bool = True,
     use_augmentation: bool = True,
     val_ratio: float = 0.25,
-    unfreeze_last_n: int = 2,
+    unfreeze_last_n: int = 1,
+    blend_alpha: float = 0.30,
+    replay_root_str: str = "",
+    replay_per_class: int = 25,
+    retake_repeat: int = 2,
 ) -> Dict:
     """
-    Fine-tune AN TOÀN trên bản sao của file .keras hiện tại:
-    - Mặc định ĐÓNG BĂNG backbone MobileNetV2, chỉ mở 2 layer Dense cuối (`dense_Dense11`, `dense_Dense12`).
-    - Giữ tập validation riêng để so sánh Trước vs. Sau retraining.
-    - KHÔNG ghi đè file gốc keras_model.keras; luôn xuất file version mới trong models/.
+    Cập nhật thêm dữ liệu retake vào file .keras MÀ KHÔNG LÀM MẤT KIẾN THỨC CŨ:
+    1) Luôn mặc định xuất phát từ `keras_model.keras` gốc + toàn bộ dữ liệu retake tích lũy.
+    2) Experience Replay: trộn thêm ảnh đại diện 11 lớp từ thư mục train gốc (nếu có).
+    3) Weight Interpolation (EMA/Blend): trộn trọng số sau khi học với trọng số gốc:
+         W_new = (1 - alpha) * W_original + alpha * W_updated
+       để giữ vững ranh giới phân loại của 10.192 ảnh gốc ngay cả khi ít ảnh retake.
     """
     label_to_id = {lbl: i for i, lbl in enumerate(class_names)}
 
-    X_list: List[np.ndarray] = []
-    y_list: List[int] = []
+    X_new_list: List[np.ndarray] = []
+    y_new_list: List[int] = []
     for _, row in df_log.iterrows():
         lbl = str(row["true_label"])
         if lbl not in label_to_id:
@@ -516,34 +609,69 @@ def safe_batch_retrain(
             continue
         try:
             img = Image.open(img_path).convert("RGB")
-            X_list.append(preprocess_pil(img))
-            y_list.append(label_to_id[lbl])
+            X_new_list.append(preprocess_pil(img))
+            y_new_list.append(label_to_id[lbl])
         except Exception:
             continue
 
-    if len(X_list) < 4:
-        raise ValueError("Cần ít nhất 4 ảnh đã gắn nhãn hợp lệ để bắt đầu học lại.")
+    if len(X_new_list) < 2:
+        raise ValueError("Cần ít nhất 2 ảnh đã gắn nhãn hợp lệ để cập nhật mô hình.")
 
-    X = np.stack(X_list, axis=0)
-    y = np.array(y_list, dtype=np.int32)
+    X_new = np.stack(X_new_list, axis=0)
+    y_new = np.array(y_new_list, dtype=np.int32)
 
-    # Tách train/val
+    # Tách train/val cho dữ liệu retake
     rng = np.random.default_rng(42)
-    indices = np.arange(len(X))
-    rng.shuffle(indices)
-    n_val = max(1, int(len(X) * val_ratio)) if len(X) >= 6 else 0
-    val_idx = indices[:n_val]
-    train_idx = indices[n_val:] if n_val > 0 else indices
+    idx_new = np.arange(len(X_new))
+    rng.shuffle(idx_new)
+    n_val_new = max(1, int(len(X_new) * val_ratio)) if len(X_new) >= 4 else 0
+    val_new_idx = idx_new[:n_val_new]
+    train_new_idx = idx_new[n_val_new:] if n_val_new > 0 else idx_new
 
-    X_train, y_train = X[train_idx], y[train_idx]
-    X_val, y_val = (X[val_idx], y[val_idx]) if n_val > 0 else (X_train, y_train)
+    X_train_parts = [np.repeat(X_new[train_new_idx], repeats=retake_repeat, axis=0)]
+    y_train_parts = [np.repeat(y_new[train_new_idx], repeats=retake_repeat, axis=0)]
 
     if use_augmentation:
-        X_train_fit, y_train_fit = _build_augmented_batch(X_train, y_train)
-    else:
-        X_train_fit, y_train_fit = X_train, y_train
+        x_aug, y_aug = _build_augmented_batch(X_new[train_new_idx], y_new[train_new_idx])
+        X_train_parts.append(x_aug)
+        y_train_parts.append(y_aug)
 
-    # Nạp bản sao độc lập để không chạm vào model đang chạy trong RAM
+    # Tách một phần Replay làm tập giữ kiến thức cũ (nếu có thư mục train gốc)
+    X_replay_val = np.empty((0, *IMG_SIZE, 3), dtype=np.float32)
+    y_replay_val = np.empty((0,), dtype=np.int32)
+    replay_counts: Dict[str, int] = {}
+    replay_total_loaded = 0
+
+    if replay_root_str.strip():
+        replay_root = Path(replay_root_str.strip())
+        if replay_root.exists() and replay_root.is_dir():
+            X_rep_list, y_rep_list, replay_counts = load_replay_samples(
+                replay_root, class_names, per_class=replay_per_class
+            )
+            if X_rep_list:
+                X_rep = np.stack(X_rep_list, axis=0)
+                y_rep = np.array(y_rep_list, dtype=np.int32)
+                replay_total_loaded = len(X_rep)
+
+                idx_rep = np.arange(len(X_rep))
+                rng.shuffle(idx_rep)
+                n_val_rep = max(1, int(len(X_rep) * 0.2)) if len(X_rep) >= 10 else 0
+                if n_val_rep > 0:
+                    X_replay_val = X_rep[idx_rep[:n_val_rep]]
+                    y_replay_val = y_rep[idx_rep[:n_val_rep]]
+                    X_train_parts.append(X_rep[idx_rep[n_val_rep:]])
+                    y_train_parts.append(y_rep[idx_rep[n_val_rep:]])
+                else:
+                    X_train_parts.append(X_rep)
+                    y_train_parts.append(y_rep)
+
+    X_train_fit = np.concatenate(X_train_parts, axis=0)
+    y_train_fit = np.concatenate(y_train_parts, axis=0)
+
+    X_val_new = X_new[val_new_idx] if n_val_new > 0 else X_new
+    y_val_new = y_new[val_new_idx] if n_val_new > 0 else y_new
+
+    # Nạp bản sao độc lập từ base_model_path
     try:
         model = keras_lib.models.load_model(base_model_path, compile=False)
         opt_cls = keras_lib.optimizers.Adam
@@ -553,9 +681,14 @@ def safe_batch_retrain(
         model = tf_keras.models.load_model(base_model_path, compile=False)
         opt_cls = tf_keras.optimizers.Adam
 
-    # Đánh giá trước khi train
-    preds_before = np.argmax(model.predict(X_val, verbose=0), axis=1)
-    acc_before = float(np.mean(preds_before == y_val)) * 100.0
+    # Lưu bản chụp trọng số gốc để TRỘN (Weight Blending) sau khi train
+    orig_weights = [w.copy() for w in model.get_weights()]
+
+    # Đánh giá TRƯỚC khi cập nhật
+    new_acc_before = float(np.mean(np.argmax(model.predict(X_val_new, verbose=0), axis=1) == y_val_new)) * 100.0
+    rep_acc_before = None
+    if len(X_replay_val) > 0:
+        rep_acc_before = float(np.mean(np.argmax(model.predict(X_replay_val, verbose=0), axis=1) == y_replay_val)) * 100.0
 
     # Đóng băng toàn bộ backbone, chỉ mở `unfreeze_last_n` layer cuối
     for layer in model.layers:
@@ -585,34 +718,48 @@ def safe_batch_retrain(
         y_train_fit,
         epochs=epochs,
         batch_size=min(batch_size, len(X_train_fit)),
-        validation_data=(X_val, y_val) if n_val > 0 else None,
+        validation_data=(X_val_new, y_val_new),
         class_weight=class_weight,
         verbose=0,
     )
 
-    preds_after = np.argmax(model.predict(X_val, verbose=0), axis=1)
-    acc_after = float(np.mean(preds_after == y_val)) * 100.0
+    # TRỘN TRỌNG SỐ GỐC & TRỌNG SỐ MỚI (chống quên kiến thức gốc!)
+    alpha = float(np.clip(blend_alpha, 0.05, 1.0))
+    if alpha < 1.0:
+        updated_weights = model.get_weights()
+        blended_weights = [
+            (1.0 - alpha) * w_orig + alpha * w_upd
+            for w_orig, w_upd in zip(orig_weights, updated_weights)
+        ]
+        model.set_weights(blended_weights)
 
-    # Xuất file .keras mới có timestamp
+    # Đánh giá SAU khi trộn trọng số
+    new_acc_after = float(np.mean(np.argmax(model.predict(X_val_new, verbose=0), axis=1) == y_val_new)) * 100.0
+    rep_acc_after = None
+    if len(X_replay_val) > 0:
+        rep_acc_after = float(np.mean(np.argmax(model.predict(X_replay_val, verbose=0), axis=1) == y_replay_val)) * 100.0
+
+    # Xuất file .keras mới có timestamp (KHÔNG ghi đè keras_model.keras gốc)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     existing_versions = sorted(MODELS_DIR.glob("keras_model_v*.keras"))
     next_ver = len(existing_versions) + 1
     out_path = MODELS_DIR / f"keras_model_v{next_ver}_{ts}.keras"
     model.save(out_path)
 
-    # Ghi lịch sử retraining
     rec = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "base_model": base_model_path.name,
         "output_model": out_path.name,
-        "total_samples": len(X),
-        "train_samples": len(X_train),
-        "val_samples": len(X_val),
+        "retake_samples": len(X_new),
+        "replay_samples": replay_total_loaded,
         "epochs": epochs,
         "lr": learning_rate,
         "unfreeze_last_n": unfreeze_last_n,
-        "val_acc_before": round(acc_before, 2),
-        "val_acc_after": round(acc_after, 2),
+        "blend_alpha": alpha,
+        "retake_val_before": round(new_acc_before, 2),
+        "retake_val_after": round(new_acc_after, 2),
+        "replay_val_before": round(rep_acc_before, 2) if rep_acc_before is not None else "",
+        "replay_val_after": round(rep_acc_after, 2) if rep_acc_after is not None else "",
     }
     if BACKUP_LOG_PATH.exists():
         hist_df = pd.read_csv(BACKUP_LOG_PATH)
@@ -623,13 +770,18 @@ def safe_batch_retrain(
 
     return {
         "output_path": out_path,
-        "acc_before": acc_before,
-        "acc_after": acc_after,
+        "new_acc_before": new_acc_before,
+        "new_acc_after": new_acc_after,
+        "rep_acc_before": rep_acc_before,
+        "rep_acc_after": rep_acc_after,
+        "replay_total_loaded": replay_total_loaded,
+        "replay_counts": replay_counts,
+        "blend_alpha": alpha,
         "history": history.history,
-        "n_train": len(X_train),
-        "n_val": len(X_val),
-        "n_total": len(X),
-        "n_val_holdout": n_val,
+        "n_train_fit": len(X_train_fit),
+        "n_val_new": len(X_val_new),
+        "n_retake_total": len(X_new),
+        "base_model_name": base_model_path.name,
     }
 
 
@@ -637,7 +789,7 @@ def safe_batch_retrain(
 # GIAO DIỆN STREAMLIT
 # ==============================================================================
 st.set_page_config(
-    page_title="GREEN AI — Review & Retrain Studio",
+    page_title="GREEN AI — Incremental Update & Review Studio",
     page_icon="♻️",
     layout="wide",
 )
@@ -646,7 +798,6 @@ class_names = load_labels()
 active_model_path = get_active_model_path()
 model = load_model_cached(str(active_model_path), active_model_path.stat().st_mtime)
 
-# Khởi tạo session state
 if "current_img" not in st.session_state:
     st.session_state.current_img = None
 if "current_source" not in st.session_state:
@@ -660,7 +811,6 @@ if "seen_urls" not in st.session_state:
 if "last_retrain" not in st.session_state:
     st.session_state.last_retrain = None
 
-# Sidebar: trạng thái model & thiết lập nguồn ảnh
 with st.sidebar:
     st.header("⚙️ Cấu hình")
     st.success(f"Model đang chạy:\n`{active_model_path.name}`")
@@ -701,7 +851,7 @@ with st.sidebar:
 
     st.divider()
     df_sidebar = load_review_log()
-    st.metric("Tổng ảnh đã review", len(df_sidebar))
+    st.metric("Tổng ảnh retake đã lưu", len(df_sidebar))
     if len(df_sidebar) > 0:
         acc_live = float(df_sidebar["is_correct"].mean()) * 100.0
         st.metric("Độ chính xác tích lũy", f"{acc_live:.1f}%")
@@ -711,17 +861,17 @@ with st.sidebar:
                 st.toast(msg)
                 st.rerun()
 
-st.title("♻️ GREEN AI — Kiểm tra, Sửa lỗi & Xuất file `.keras` mới")
+st.title("♻️ GREEN AI — Bổ sung dữ liệu & Cập nhật `.keras` an toàn")
 st.caption(
-    "Lấy ảnh không watermark → AI đoán → bạn xác nhận Đúng/Sai → lưu vào bộ dữ liệu sửa lỗi → "
-    "huấn luyện lại theo batch an toàn và xuất file `.keras` mới."
+    "Giữ nguyên kiến thức của `keras_model.keras` gốc bằng **Experience Replay** (trộn ảnh gốc) "
+    "+ **Weight Blending** (trộn trọng số cũ/mới) khi thêm dữ liệu retake."
 )
 
 tab_auto, tab_upload, tab_retrain, tab_history = st.tabs(
     [
         "🎲 Lấy ảnh random & Review",
         "📤 Tải ảnh / Camera",
-        "🧠 Học lại & Xuất .keras",
+        "🧠 Cập nhật thêm vào .keras",
         "📊 Lịch sử review",
     ]
 )
@@ -809,7 +959,6 @@ with tab_auto:
             ).set_index("Nhãn")
             st.bar_chart(top3_df, height=160)
 
-            st.markdown("---")
             st.write("### Đánh giá kết quả của AI")
             b_ok, b_bad = st.columns(2)
             if b_ok.button("✅ AI đoán đúng", use_container_width=True, key="btn_ok"):
@@ -869,7 +1018,7 @@ with tab_auto:
 
 
 # ==============================================================================
-# TAB 2: TẢI ẢNH THỦ CÔNG / CHỤP CAMERA (DỰ PHÒNG OFFLINE)
+# TAB 2: TẢI ẢNH THỦ CÔNG / CHỤP CAMERA
 # ==============================================================================
 with tab_upload:
     up_col, cam_col = st.columns(2)
@@ -905,12 +1054,12 @@ with tab_upload:
                 )[["Nhãn", "Xác suất (%)"]]
             )
             lbl_u = st.selectbox(
-                "Nhãn đúng để lưu vào bộ học lại:",
+                "Nhãn đúng để lưu vào bộ học thêm:",
                 class_names,
                 index=class_names.index(final_u) if final_u in class_names else 0,
                 key="upload_true_lbl",
             )
-            if st.button("💾 Lưu ảnh này vào bộ dữ liệu sửa lỗi", use_container_width=True):
+            if st.button("💾 Lưu ảnh này vào bộ dữ liệu retake", use_container_width=True):
                 save_feedback(
                     chosen_img,
                     chosen_src,
@@ -925,46 +1074,80 @@ with tab_upload:
 
 
 # ==============================================================================
-# TAB 3: HUẤN LUYỆN LẠI THEO BATCH & XUẤT FILE .KERAS MỚI
+# TAB 3: CẬP NHẬT THÊM VÀO .KERAS (KHÔNG GHI ĐÈ / KHÔNG MẤT KIẾN THỨC CŨ)
 # ==============================================================================
 with tab_retrain:
     df_log = load_review_log()
-    st.subheader("1. Dữ liệu đã thu thập để học lại")
+    st.subheader("1. Dữ liệu retake đã tích lũy")
     if df_log.empty:
         st.info("Chưa có ảnh nào được đánh giá. Hãy sang tab **Lấy ảnh random & Review** trước nhé.")
     else:
         counts = df_log["true_label"].value_counts().reindex(class_names, fill_value=0)
-        st.bar_chart(counts, height=200)
+        st.bar_chart(counts, height=190)
         wrong_cnt = int((df_log["is_correct"] == 0).sum())
         st.caption(
-            f"Tổng: **{len(df_log)}** ảnh | Trong đó **{wrong_cnt}** ca sửa sai "
-            f"(nên ưu tiên gom đều 5–10 ảnh mỗi lớp hay nhầm trước khi bấm học lại)."
+            f"Tổng: **{len(df_log)}** ảnh retake | Trong đó **{wrong_cnt}** ca sửa sai."
         )
 
-    st.subheader("2. Cấu hình Retrain an toàn (không ghi đè model gốc)")
+    st.subheader("2. Chống quên kiến thức gốc (Replay + Weight Blending)")
+    always_from_orig = st.checkbox(
+        "Luôn học cộng dồn từ `keras_model.keras` gốc (khuyên dùng — tránh sai số chồng chất v1 → v2 → v3)",
+        value=True,
+    )
+    replay_default = guess_replay_root()
+    replay_root_str = st.text_input(
+        "Thư mục ảnh train gốc (Replay Buffer — khuyên điền nếu còn giữ dataset gốc)",
+        value=replay_default,
+        placeholder=r"vd: D:\giaphuluu&quynhnhu\Dataset\train",
+        help="App sẽ lấy ngẫu nhiên một ít ảnh từ đủ 11 lớp gốc trộn cùng ảnh retake để mô hình KHÔNG quên các lớp cũ.",
+    )
+    if replay_root_str.strip() and Path(replay_root_str.strip()).exists():
+        st.success("✅ Đã kết nối thư mục Replay Buffer — sẽ trộn dữ liệu gốc cùng dữ liệu retake.")
+    else:
+        st.warning(
+            "⚠️ Chưa kết nối thư mục ảnh train gốc. Chế độ **Weight Blending (trộn trọng số gốc/mới)** "
+            "sẽ tự bảo vệ kiến thức cũ — hãy giữ hệ số trộn α ở mức thấp (**0.20 – 0.35**)."
+        )
+
     p1, p2, p3, p4 = st.columns(4)
-    epochs = p1.number_input("Số epoch", min_value=1, max_value=50, value=8)
-    lr = p2.select_slider(
-        "Learning rate", options=[1e-5, 5e-5, 1e-4, 3e-4, 5e-4, 1e-3], value=1e-4
+    blend_alpha = p1.slider(
+        "Mức cập nhật α (Blend)",
+        min_value=0.05,
+        max_value=1.0,
+        value=0.30,
+        step=0.05,
+        help="0.30 = giữ 70% trọng số gốc + nhận 30% cập nhật mới. Càng thấp càng ít quên kiến thức cũ.",
     )
-    unfreeze_n = p3.selectbox(
+    replay_per_class = p2.number_input(
+        "Ảnh gốc mỗi lớp (Replay)", min_value=0, max_value=200, value=25, step=5
+    )
+    epochs = p3.number_input("Số epoch", min_value=1, max_value=30, value=4)
+    lr = p4.select_slider(
+        "Learning rate", options=[1e-5, 2e-5, 3e-5, 5e-5, 1e-4, 3e-4], value=3e-5
+    )
+
+    q1, q2, q3 = st.columns(3)
+    unfreeze_n = q1.selectbox(
         "Số layer cuối mở khóa",
-        [1, 2, 4],
-        index=1,
-        help="2 = chỉ fine-tune Dense(100) và Dense(11), đóng băng toàn bộ MobileNetV2.",
+        [1, 2],
+        index=0,
+        help="1 = chỉ cập nhật lớp đầu ra Dense(11) (an toàn nhất). 2 = mở thêm Dense(100).",
     )
-    use_cw = p4.checkbox("Cân bằng trọng số lớp", value=True)
-    use_aug = st.checkbox("Tăng cường ảnh (lật ngang + chỉnh sáng nhẹ)", value=True)
+    use_cw = q2.checkbox("Cân bằng trọng số lớp", value=True)
+    use_aug = q3.checkbox("Tăng cường ảnh retake (lật + sáng)", value=True)
+
+    base_for_train = ORIGINAL_MODEL_PATH if always_from_orig else active_model_path
+    st.caption(f"Mô hình nền sẽ lấy để cộng dồn: **`{base_for_train.name}`** (không bao giờ ghi đè file này).")
 
     if st.button(
-        "🚀 Bắt đầu học lại & Xuất file .keras mới",
+        "🚀 Học bổ sung & Xuất file .keras mới",
         type="primary",
-        disabled=len(df_log) < 4,
+        disabled=len(df_log) < 2,
     ):
-        with st.spinner("Đang fine-tune các layer cuối và xuất file .keras mới..."):
+        with st.spinner("Đang trộn dữ liệu, fine-tune nhẹ và blending trọng số gốc..."):
             try:
-                res = safe_batch_retrain(
-                    base_model_path=active_model_path,
+                res = incremental_update_keras(
+                    base_model_path=base_for_train,
                     class_names=class_names,
                     df_log=df_log,
                     epochs=int(epochs),
@@ -972,20 +1155,39 @@ with tab_retrain:
                     use_class_weight=use_cw,
                     use_augmentation=use_aug,
                     unfreeze_last_n=int(unfreeze_n),
+                    blend_alpha=float(blend_alpha),
+                    replay_root_str=replay_root_str,
+                    replay_per_class=int(replay_per_class),
                 )
                 st.session_state.last_retrain = res
             except Exception as exc:
-                st.error(f"Huấn luyện thất bại: {exc}")
+                st.error(f"Cập nhật thất bại: {exc}")
 
     if st.session_state.last_retrain is not None:
         res = st.session_state.last_retrain
         out_p: Path = res["output_path"]
-        delta = res["acc_after"] - res["acc_before"]
-        st.success(f"Đã tạo model mới: **`{out_p.name}`**")
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Val Accuracy trước", f"{res['acc_before']:.1f}%")
-        m2.metric("Val Accuracy sau", f"{res['acc_after']:.1f}%", delta=f"{delta:+.1f}%")
-        m3.metric("Mẫu train / val", f"{res['n_train']} / {res['n_val']}")
+        d_new = res["new_acc_after"] - res["new_acc_before"]
+        st.success(
+            f"Đã xuất model cộng dồn: **`{out_p.name}`** "
+            f"(nền: `{res['base_model_name']}`, α={res['blend_alpha']:.2f}, "
+            f"trộn **{res['replay_total_loaded']}** ảnh gốc + **{res['n_retake_total']}** ảnh retake)"
+        )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Retake Val trước", f"{res['new_acc_before']:.1f}%")
+        m2.metric("Retake Val sau", f"{res['new_acc_after']:.1f}%", delta=f"{d_new:+.1f}%")
+        if res["rep_acc_before"] is not None and res["rep_acc_after"] is not None:
+            d_rep = res["rep_acc_after"] - res["rep_acc_before"]
+            m3.metric("Ảnh gốc Val trước", f"{res['rep_acc_before']:.1f}%")
+            m4.metric("Ảnh gốc Val sau", f"{res['rep_acc_after']:.1f}%", delta=f"{d_rep:+.1f}%")
+            if d_rep < -5.0:
+                st.error(
+                    "⚠️ Độ chính xác trên ảnh gốc giảm hơn 5%! Hãy giảm **Mức cập nhật α** (vd 0.15–0.20) "
+                    "hoặc tăng **Ảnh gốc mỗi lớp (Replay)** rồi chạy lại."
+                )
+        else:
+            m3.metric("Tổng mẫu train", f"{res['n_train_fit']}")
+            m4.metric("Trọng số gốc giữ lại", f"{(1.0 - res['blend_alpha'])*100:.0f}%")
 
         hist = res["history"]
         if "loss" in hist:
